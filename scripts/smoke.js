@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 async function main() {
+  fs.mkdirSync(path.join(__dirname, "../work"), { recursive: true });
   const directory = fs.mkdtempSync(path.join(__dirname, "../work/nova-campus-smoke-"));
   process.env.DB_PATH = path.join(directory, "smoke.db");
 
