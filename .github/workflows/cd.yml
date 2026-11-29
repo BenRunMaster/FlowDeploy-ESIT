@@ -78,6 +78,7 @@ jobs:
             if [ "$i" -lt 20 ]; then sleep 15; fi
           done
           echo "::error::/health no respondió 200 tras 20 intentos."
+          exit 1
 
       - name: Resumen
         if: always()
