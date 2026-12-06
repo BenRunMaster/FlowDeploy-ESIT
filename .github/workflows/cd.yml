@@ -18,14 +18,27 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    name: Validación previa al despliegue
+    uses: ./.github/workflows/ci.yml
+
   deploy:
     name: Despliegue y verificación de salud
+    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Verificar rama para despliegue real
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::El despliegue real solo está permitido desde main."
+            exit 1
+          fi
 
       - name: Verificar disponibilidad del hook
         id: hook
@@ -91,6 +104,7 @@ jobs:
             echo "- Rama: \`${{ github.ref_name }}\`"
             echo "- Disparo: ${{ github.event_name }}"
             echo "- Simulación: $SIM"
+            echo "- CI previo: ${{ needs.ci.result }}"
             echo "- Secreto del hook: ${{ steps.hook.outputs.presente }}"
             echo "- Resultado: ${{ job.status }}"
           } >> "$GITHUB_STEP_SUMMARY"
