@@ -4,6 +4,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -39,4 +40,3 @@ jobs:
 
       - name: Smoke test de la app
         run: npm run smoke
-
