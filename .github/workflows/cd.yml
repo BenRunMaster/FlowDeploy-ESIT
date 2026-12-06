@@ -18,14 +18,27 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    name: Validación previa al despliegue
+    uses: ./.github/workflows/ci.yml
+
   deploy:
     name: Despliegue y verificación de salud
+    needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Verificar rama para despliegue real
+        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::El despliegue real solo está permitido desde main."
+            exit 1
+          fi
 
       - name: Verificar disponibilidad del hook
         id: hook
@@ -49,15 +62,30 @@ jobs:
             echo "::error::Despliegue no ejecutado: el secreto RENDER_DEPLOY_HOOK_URL no está configurado."
             exit 1
           fi
-          code=$(curl -s -o /tmp/hook.out -w "%{http_code}" -X POST "$HOOK" --max-time 30) || code=000
-          echo "Render respondió: $code"
-          cat /tmp/hook.out
-          case "$code" in
-            200|201|202) echo "Despliegue aceptado." ;;
-            *) echo "::error::Render rechazó la solicitud ($code)"; exit 1 ;;
+
+          case "$HOOK" in
+            *\?*) DEPLOY_URL="${HOOK}&ref=${GITHUB_SHA}" ;;
+            *) DEPLOY_URL="${HOOK}?ref=${GITHUB_SHA}" ;;
           esac
 
-      - name: Verificar salud del servicio
+          echo "Solicitando despliegue del commit: $GITHUB_SHA"
+
+          code=$(curl -s -o /tmp/hook.out -w "%{http_code}" \
+            -X POST "$DEPLOY_URL" --max-time 30) || code=000
+
+          echo "Render respondió: $code"
+
+          case "$code" in
+            200|201|202)
+              echo "Despliegue aceptado."
+              ;;
+            *)
+              echo "::error::Render rechazó la solicitud ($code)."
+              exit 1
+              ;;
+          esac
+
+      - name: Verificar salud y commit publicado
         if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
         env:
           URL: ${{ secrets.HEALTHCHECK_URL }}
@@ -66,31 +94,78 @@ jobs:
             echo "::error::HEALTHCHECK_URL no está configurado."
             exit 1
           fi
+
+          command -v jq >/dev/null || {
+            echo "::error::jq no está disponible para validar /version."
+            exit 1
+          }
+
+          BASE_URL="${URL%/}"
+          VERSION_FILE=$(mktemp)
+          trap 'rm -f "$VERSION_FILE"' EXIT
+
+          echo "Commit esperado: $GITHUB_SHA"
+
           for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w "%{http_code}" "$URL/health" --max-time 10) || code=000
-            if [ "$code" = "200" ]; then
-              echo "Servicio en línea tras $i intento(s)."
-              curl -s "$URL/version" || true
-              echo
-              exit 0
+            health_code=$(curl -s -o /dev/null -w "%{http_code}" \
+              -H "Cache-Control: no-cache" \
+              "$BASE_URL/health" --max-time 10) || health_code=000
+
+            if [ "$health_code" = "200" ]; then
+              version_code=$(curl -s -o "$VERSION_FILE" -w "%{http_code}" \
+                -H "Cache-Control: no-cache" \
+                "$BASE_URL/version" --max-time 10) || version_code=000
+
+              if [ "$version_code" = "200" ]; then
+                published_commit=$(jq -er \
+                  '.commit | select(type == "string" and length > 0)' \
+                  "$VERSION_FILE" 2>/dev/null) || published_commit=""
+
+                if [ "$published_commit" = "$GITHUB_SHA" ]; then
+                  echo "Servicio en línea con el commit esperado tras $i intento(s)."
+                  echo "Commit publicado: $published_commit"
+                  exit 0
+                fi
+
+                echo "Intento $i/20: /health HTTP 200; el commit publicado todavía no coincide."
+                echo "Commit recibido: ${published_commit:-ausente o respuesta inválida}"
+              else
+                echo "Intento $i/20: /health HTTP 200; /version HTTP $version_code."
+              fi
+            else
+              echo "Intento $i/20: /health HTTP $health_code."
             fi
-            echo "Intento $i/20: HTTP $code"
-            if [ "$i" -lt 20 ]; then sleep 15; fi
+
+            if [ "$i" -lt 20 ]; then
+              sleep 15
+            fi
           done
-          echo "::error::/health no respondió 200 tras 20 intentos."
+
+          echo "::error::No se confirmó /health HTTP 200 y el commit esperado en /version tras 20 intentos."
           exit 1
 
       - name: Resumen
         if: always()
+        env:
+          SIMULATION: ${{ inputs.dry_run }}
+          RUN_COMMIT: ${{ github.sha }}
+          RUN_BRANCH: ${{ github.ref_name }}
+          RUN_EVENT: ${{ github.event_name }}
+          CI_RESULT: ${{ needs.ci.result }}
+          HOOK_PRESENT: ${{ steps.hook.outputs.presente }}
+          JOB_RESULT: ${{ job.status }}
         run: |
-          SIM="${{ inputs.dry_run }}"
-          if [ -z "$SIM" ]; then SIM="no aplica (push)"; fi
+          if [ -z "$SIMULATION" ]; then
+            SIMULATION="no aplica (push)"
+          fi
+
           {
             echo "### CD — Render"
-            echo "- Commit del run: \`${{ github.sha }}\`"
-            echo "- Rama: \`${{ github.ref_name }}\`"
-            echo "- Disparo: ${{ github.event_name }}"
-            echo "- Simulación: $SIM"
-            echo "- Secreto del hook: ${{ steps.hook.outputs.presente }}"
-            echo "- Resultado: ${{ job.status }}"
+            echo "- Commit del run: \`$RUN_COMMIT\`"
+            echo "- Rama: \`$RUN_BRANCH\`"
+            echo "- Disparo: $RUN_EVENT"
+            echo "- Simulación: $SIMULATION"
+            echo "- CI previo: $CI_RESULT"
+            echo "- Secreto del hook: $HOOK_PRESENT"
+            echo "- Resultado: $JOB_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
